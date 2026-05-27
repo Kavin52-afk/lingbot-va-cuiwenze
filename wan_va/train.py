@@ -520,6 +520,9 @@ def run(args):
     if args.save_root is not None:
         config.save_root = args.save_root
 
+    if args.num_steps is not None:
+        config.num_steps = args.num_steps
+
     if rank == 0:
         logger.info(f"Using config: {args.config_name}")
         logger.info(f"World size: {world_size}, Local rank: {local_rank}")
@@ -542,6 +545,12 @@ def main():
         type=str,
         default=None,
         help="Root directory for saving checkpoints",
+    )
+    parser.add_argument(
+        "--num-steps",
+        type=int,
+        default=None,
+        help="Override training steps for smoke tests or short runs",
     )
 
     args = parser.parse_args()

@@ -1,1 +1,12 @@
 *.pyc
+dataset/*
+!dataset/preprocess/
+!dataset/preprocess/**
+checkpoints/
+.*cache/
+.venv/
+*.def
+*.sif
+train_out/
+*.log
+__pycache__/

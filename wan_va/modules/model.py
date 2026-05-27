@@ -100,6 +100,7 @@ class FlexAttnFunc(nn.Module):
         window_size,
         patch_size,
         device,
+        text_seq_len,
     ):
         torch._inductor.config.realize_opcount_threshold = 100
         B, _, L_F, L_H, L_W = latent_shape
@@ -133,7 +134,7 @@ class FlexAttnFunc(nn.Module):
             )
         FlexAttnFunc.attention_mask = block_mask
 
-        text_seq_ids = torch.arange(B)[:, None].expand(-1, 512).flatten()
+        text_seq_ids = torch.arange(B)[:, None].expand(-1, text_seq_len).flatten()
         mask_mod_cross = FlexAttnFunc._get_cross_mask_mod(seq_ids.long().to(device), text_seq_ids.long().to(device))
         block_mask_cross = FlexAttnFunc.compiled_create_block_mask(
                 mask_mod_cross, 1, 1, len(seq_ids), len(text_seq_ids), device=device, _compile=True
@@ -712,6 +713,7 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
         latent_hidden_states = self._input_embed(latent_dict['noisy_latents'], input_type='latent').flatten(0, 1)[None]
         action_hidden_states = self._input_embed(action_dict['noisy_latents'], input_type='action').flatten(0, 1)[None]
         text_hidden_states = self._input_embed(latent_dict["text_emb"], input_type='text')
+        text_seq_len = text_hidden_states.shape[1]
 
         text_hidden_states = text_hidden_states.flatten(0, 1)[None]
 
@@ -768,7 +770,8 @@ class WanTransformer3DModel(ModelMixin, ConfigMixin):
                                input_dict["chunk_size"],
                                window_size=input_dict['window_size'],
                                patch_size=self.patch_size,
-                               device=hidden_states.device
+                               device=hidden_states.device,
+                               text_seq_len=text_seq_len,
                                )
 
         for block in self.blocks:
