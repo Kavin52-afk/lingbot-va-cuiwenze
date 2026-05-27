@@ -8,11 +8,10 @@ va_oven_train_cfg = EasyDict(__name__="Config: VA oven train")
 va_oven_train_cfg.update(va_robotwin_cfg)
 
 va_oven_train_cfg.wan22_pretrained_model_name_or_path = (
-    "/mnt/inspurfs/eb3d_t/gaochao/codes/abab/lingbot-va/checkpoints/lingbot-va-base"
+    "./checkpoints/lingbot-va-base"
 )
 va_oven_train_cfg.dataset_path = (
-    "/mnt/inspurfs/eb3d_t/gaochao/codes/abab/lingbot-va/"
-    "dataset/Put_the_dish_into_the_oven_to_heat_it_up"
+    "./dataset/Put_the_dish_into_the_oven_to_heat_it_up"
 )
 va_oven_train_cfg.empty_emb_path = (
     va_oven_train_cfg.dataset_path + "/empty_emb.pt"
