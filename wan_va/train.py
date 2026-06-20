@@ -165,7 +165,16 @@ class Trainer:
         return batch
 
     @torch.no_grad()
-    def _add_noise(self, latent, train_scheduler, action_mask=False, action_mode=False, noisy_cond_prob=0.):
+    def _add_noise(
+        self,
+        latent,
+        train_scheduler,
+        action_mask=False,
+        action_mode=False,
+        noisy_cond_prob=0.,
+        noisy_cond_s_min=0.5,
+        noisy_cond_s_max=1.0,
+    ):
         B, C, F, H, W = latent.shape
 
         timestep_ids = sample_timestep_id(batch_size=F, num_train_timesteps=train_scheduler.num_train_timesteps)
@@ -192,8 +201,8 @@ class Trainer:
         if torch.rand(1).item() < noisy_cond_prob:
             cond_timestep_ids = sample_timestep_id(
                     batch_size=F,
-                    min_timestep_bd=0.5, 
-                    max_timestep_bd=1.0, 
+                    min_timestep_bd=noisy_cond_s_min, 
+                    max_timestep_bd=noisy_cond_s_max, 
                     num_train_timesteps=train_scheduler.num_train_timesteps,
                 )
             noise = torch.zeros_like(latent).normal_()
@@ -253,46 +262,144 @@ class Trainer:
             input_dict[key] = value.to(self.device)#.to(self.dtype)
         return input_dict
 
-    def compute_loss(self,
-        input_dict,
-        pred
-    ):
+    def _reduce_frame_loss(self, loss, mask=None):
+        loss = loss.permute(0, 2, 3, 4, 1)
+        loss = loss.flatten(0, 1).flatten(1)
+        if mask is None:
+            mask = torch.ones_like(loss)
+            valid_frames = torch.ones(loss.shape[0], device=loss.device, dtype=torch.bool)
+        else:
+            mask = mask.float().permute(0, 2, 3, 4, 1)
+            mask = mask.flatten(0, 1).flatten(1).expand_as(loss)
+            valid_frames = mask.sum(dim=1) > 0
+        frame_loss = loss.sum(dim=1) / (mask.sum(dim=1) + 1e-6)
+        return frame_loss[valid_frames].mean()
+
+    def _decode_train_pred(self, input_dict, pred):
         latent_pred, action_pred = pred
-        action_pred = rearrange(action_pred, 'b (f n) c -> b c f n 1', f=input_dict['action_dict']['targets'].shape[-3])
+        action_pred = rearrange(
+            action_pred,
+            'b (f n) c -> b c f n 1',
+            f=input_dict['action_dict']['targets'].shape[-3],
+        )
         latent_pred = data_seq_to_patch(
-                        self.patch_size, latent_pred,
-                        input_dict['latent_dict']['targets'].shape[-3], input_dict['latent_dict']['targets'].shape[-2],
-                        input_dict['latent_dict']['targets'].shape[-1], batch_size=latent_pred.shape[0])
+            self.patch_size,
+            latent_pred,
+            input_dict['latent_dict']['targets'].shape[-3],
+            input_dict['latent_dict']['targets'].shape[-2],
+            input_dict['latent_dict']['targets'].shape[-1],
+            batch_size=latent_pred.shape[0],
+        )
+        return latent_pred, action_pred
+
+    def _latent_loss(self, input_dict, latent_pred, frame_mask=None):
         Bn, Fn = input_dict['latent_dict']['timesteps'].shape
-        latent_loss_weight = self.train_scheduler_latent.training_weight(input_dict['latent_dict']['timesteps'].flatten()).reshape(Bn, Fn)
-        action_loss_weight = self.train_scheduler_action.training_weight(input_dict['action_dict']['timesteps'].flatten()).reshape(Bn, Fn)
-
-        # Frame-wise video loss calculation
-        latent_loss = F.mse_loss(latent_pred.float(), input_dict['latent_dict']['targets'].float().detach(), reduction='none')
+        latent_loss_weight = self.train_scheduler_latent.training_weight(
+            input_dict['latent_dict']['timesteps'].flatten()
+        ).reshape(Bn, Fn)
+        latent_loss = F.mse_loss(
+            latent_pred.float(),
+            input_dict['latent_dict']['targets'].float().detach(),
+            reduction='none',
+        )
         latent_loss = latent_loss * latent_loss_weight[:, None, :, None, None]
-        # Permute to (B, F, H, W, C) and flatten to (B*F, H*W*C)
-        latent_loss = latent_loss.permute(0, 2, 3, 4, 1)  # (B, C, F, H, W) -> (B, F, H, W, C)
-        latent_loss = latent_loss.flatten(0, 1).flatten(1)  # (B, F, H, W, C) -> (B*F, H*W*C)
-        # Sum per frame and compute mask per frame
-        latent_loss_per_frame = latent_loss.sum(dim=1)  # (B*F,)
-        latent_mask_per_frame = torch.ones_like(latent_loss).sum(dim=1)  # (B*F,)
-        latent_loss = (latent_loss_per_frame / (latent_mask_per_frame + 1e-6)).mean()
+        return self._reduce_frame_loss(latent_loss, frame_mask)
 
-        # Frame-wise action loss calculation
-        action_loss = F.mse_loss(action_pred.float(), input_dict['action_dict']['targets'].float().detach(), reduction='none')
+    def _action_loss(self, input_dict, action_pred):
+        Bn, Fn = input_dict['action_dict']['timesteps'].shape
+        action_loss_weight = self.train_scheduler_action.training_weight(
+            input_dict['action_dict']['timesteps'].flatten()
+        ).reshape(Bn, Fn)
+        action_mask = input_dict['action_dict']['actions_mask'].float()
+        action_loss = F.mse_loss(
+            action_pred.float(),
+            input_dict['action_dict']['targets'].float().detach(),
+            reduction='none',
+        )
         action_loss = action_loss * action_loss_weight[:, None, :, None, None]
-        action_loss = action_loss * input_dict['action_dict']['actions_mask'].float()
-        # Permute to (B, F, H, W, C) and flatten to (B*F, H*W*C)
-        action_loss = action_loss.permute(0, 2, 3, 4, 1)  # (B, C, F, H, W) -> (B, F, H, W, C)
-        action_mask = input_dict['action_dict']['actions_mask'].float().permute(0, 2, 3, 4, 1)  # (B, C, F, H, W) -> (B, F, H, W, C)
-        action_loss = action_loss.flatten(0, 1).flatten(1)  # (B, F, H, W, C) -> (B*F, H*W*C)
-        action_mask = action_mask.flatten(0, 1).flatten(1)  # (B, F, H, W, C) -> (B*F, H*W*C)
-        # Sum per frame and normalize by mask per frame
-        action_loss_per_frame = action_loss.sum(dim=1)  # (B*F,)
-        action_mask_per_frame = action_mask.sum(dim=1)  # (B*F,)
-        action_loss = (action_loss_per_frame / (action_mask_per_frame + 1e-6)).mean()
+        action_loss = action_loss * action_mask
+        return self._reduce_frame_loss(action_loss, action_mask)
 
+    def compute_loss(self, input_dict, pred):
+        latent_pred, action_pred = self._decode_train_pred(input_dict, pred)
+        latent_loss = self._latent_loss(input_dict, latent_pred)
+        action_loss = self._action_loss(input_dict, action_pred)
         return latent_loss / self.gradient_accumulation_steps, action_loss / self.gradient_accumulation_steps
+
+    def _make_fdm_frame_mask(self, latent):
+        B, _, Fn, _, _ = latent.shape
+        if Fn <= 1:
+            start = 0
+        else:
+            history_len = max(1, int(getattr(self.config, 'fdm_history_len', 1)))
+            horizon = max(1, int(getattr(self.config, 'fdm_horizon', 1)))
+            start = min(history_len + horizon - 1, Fn - 1)
+        if not getattr(self.config, 'fdm_loss_future_only', True):
+            start = 0
+        frame_mask = torch.zeros((B, 1, Fn, 1, 1), device=latent.device, dtype=latent.dtype)
+        frame_mask[:, :, start:] = 1
+        return frame_mask
+
+    @torch.no_grad()
+    def _prepare_fdm_input_dict(self, batch_dict):
+        latent_dict = self._add_noise(
+            latent=batch_dict['latents'],
+            train_scheduler=self.train_scheduler_latent,
+            action_mask=None,
+            action_mode=False,
+            noisy_cond_prob=getattr(self.config, 'fdm_noisy_history_prob', 0.0),
+            noisy_cond_s_min=getattr(self.config, 'fdm_noisy_history_s_min', 0.5),
+            noisy_cond_s_max=getattr(self.config, 'fdm_noisy_history_s_max', 1.0),
+        )
+        action_dict = self._add_noise(
+            latent=batch_dict['actions'],
+            train_scheduler=self.train_scheduler_action,
+            action_mask=batch_dict['actions_mask'],
+            action_mode=True,
+            noisy_cond_prob=0.0,
+        )
+
+        if getattr(self.config, 'fdm_keep_current_obs_clean', True):
+            history_len = max(1, int(getattr(self.config, 'fdm_history_len', 1)))
+            history_len = min(history_len, batch_dict['latents'].shape[2])
+            latent_dict['noisy_latents'][:, :, :history_len] = batch_dict['latents'][:, :, :history_len]
+            latent_dict['targets'][:, :, :history_len] = 0
+            latent_dict['timesteps'][:, :history_len] = 0
+            latent_dict['latent'][:, :, :history_len] = batch_dict['latents'][:, :, :history_len]
+            latent_dict['cond_timesteps'][:, :history_len] = 0
+
+            if history_len < batch_dict['latents'].shape[2]:
+                latent_dict['latent'][:, :, history_len:] = latent_dict['noisy_latents'][:, :, history_len:]
+                latent_dict['cond_timesteps'][:, history_len:] = latent_dict['timesteps'][:, history_len:]
+
+        if getattr(self.config, 'fdm_use_gt_action_condition', True):
+            action_dict['noisy_latents'] = batch_dict['actions'] * batch_dict['actions_mask'].float()
+            action_dict['targets'] = torch.zeros_like(action_dict['targets'])
+            action_dict['timesteps'] = torch.zeros_like(action_dict['timesteps'])
+
+        latent_dict['text_emb'] = batch_dict['text_emb']
+        action_dict['text_emb'] = batch_dict['text_emb']
+        action_dict['actions_mask'] = batch_dict['actions_mask']
+
+        return {
+            'latent_dict': latent_dict,
+            'action_dict': action_dict,
+            'chunk_size': int(getattr(self.config, 'fdm_chunk_size', 1)),
+            'window_size': int(getattr(self.config, 'fdm_window_size', 8)),
+            'fdm_frame_mask': self._make_fdm_frame_mask(batch_dict['latents']),
+        }
+
+    def _current_fdm_weight(self):
+        if not getattr(self.config, 'enable_fdm_loss', False):
+            return 0.0
+        return float(getattr(self.config, 'fdm_loss_weight', 1.0))
+
+    def compute_fdm_loss(self, batch):
+        input_dict = self._prepare_fdm_input_dict(batch)
+        output = self.transformer(input_dict, train_mode=True)
+        latent_pred, _ = self._decode_train_pred(input_dict, output)
+        fdm_loss = self._latent_loss(input_dict, latent_pred, input_dict['fdm_frame_mask'])
+        return fdm_loss / self.gradient_accumulation_steps
 
     def _train_step(self, batch, batch_idx):
         """Train a single batch, returns losses for logging."""
@@ -308,11 +415,22 @@ class Trainer:
 
         output = self.transformer(input_dict, train_mode=True)
         latent_loss, action_loss = self.compute_loss(input_dict, output)
-        loss = latent_loss + action_loss
+        main_loss = latent_loss + action_loss
+        main_loss.backward()
 
-        loss.backward()
+        fdm_weight = self._current_fdm_weight()
+        if fdm_weight > 0 and getattr(self.config, 'fdm_extra_forward', True):
+            fdm_loss = self.compute_fdm_loss(batch)
+            (fdm_loss * fdm_weight).backward()
+        else:
+            fdm_loss = latent_loss.new_zeros(())
 
-        losses = {'latent_loss': latent_loss.detach(), 'action_loss': action_loss.detach()}
+        losses = {
+            'latent_loss': latent_loss.detach(),
+            'action_loss': action_loss.detach(),
+            'fdm_loss': fdm_loss.detach(),
+            'fdm_weight': fdm_weight,
+        }
         
         # Only update weights after accumulating gradients
         if should_sync:
@@ -436,6 +554,7 @@ class Trainer:
         self.optimizer.zero_grad()
         accumulated_latent_losses = []
         accumulated_action_losses = []
+        accumulated_fdm_losses = []
         step_in_accumulation = 0
 
         while self.step < self.config.num_steps:
@@ -447,6 +566,7 @@ class Trainer:
             # Accumulate losses for logging
             accumulated_latent_losses.append(losses['latent_loss'])
             accumulated_action_losses.append(losses['action_loss'])
+            accumulated_fdm_losses.append(losses['fdm_loss'])
             step_in_accumulation += 1
 
             # Log and checkpoint when optimizer steps
@@ -458,10 +578,13 @@ class Trainer:
                 action_loss_show = dist_mean(torch.stack(accumulated_action_losses).sum()).detach().cpu().item()
                 max_latent_loss_show = dist_max(torch.stack(accumulated_latent_losses).sum()).detach().cpu().item()
                 max_action_loss_show = dist_max(torch.stack(accumulated_action_losses).sum()).detach().cpu().item()
+                fdm_loss_show = dist_mean(torch.stack(accumulated_fdm_losses).sum()).detach().cpu().item()
+                max_fdm_loss_show = dist_max(torch.stack(accumulated_fdm_losses).sum()).detach().cpu().item()
 
                 # Clear accumulated losses
                 accumulated_latent_losses = []
                 accumulated_action_losses = []
+                accumulated_fdm_losses = []
                 step_in_accumulation = 0
 
                 torch.cuda.synchronize()
@@ -472,19 +595,37 @@ class Trainer:
                 if self.config.rank == 0:
                     total_norm = losses['total_norm']
                     progress_bar.n += 1
-                    progress_bar.set_postfix({
+                    postfix = {
                         'latent_loss': f'{latent_loss_show:.4f}',
                         'action_loss': f'{action_loss_show:.4f}',
                         'step': self.step,
                         'grad_norm': f'{total_norm.item():.2f}',
-                        'lr': f'{lr:.2e}'
-                    })
+                        'lr': f'{lr:.2e}',
+                    }
+                    if getattr(self.config, 'enable_fdm_loss', False):
+                        postfix['fdm_loss'] = f'{fdm_loss_show:.4f}'
+                        postfix['fdm_w'] = f"{losses['fdm_weight']:.3f}"
+                    progress_bar.set_postfix(postfix)
+                    logger.info(
+                        "step=%s latent_loss=%.4f action_loss=%.4f fdm_loss=%.4f "
+                        "fdm_w=%.3f grad_norm=%.2f lr=%.2e",
+                        self.step,
+                        latent_loss_show,
+                        action_loss_show,
+                        fdm_loss_show,
+                        losses['fdm_weight'],
+                        total_norm.item(),
+                        lr,
+                    )
                     if self.config.enable_wandb:
                         self.wandb.log({
                             'loss_metrics/global_avg_video_loss': latent_loss_show,
                             'loss_metrics/global_avg_action_loss': action_loss_show,
                             'loss_metrics/global_max_video_loss': max_latent_loss_show,
                             'loss_metrics/global_max_action_loss': max_action_loss_show,
+                            'loss_metrics/global_avg_fdm_loss': fdm_loss_show,
+                            'loss_metrics/global_max_fdm_loss': max_fdm_loss_show,
+                            'loss_metrics/fdm_weight': losses['fdm_weight'],
                             'grad_norm': total_norm.item(),
                             'lr': lr,
                         }, step=self.step)
@@ -523,6 +664,15 @@ def run(args):
     if args.num_steps is not None:
         config.num_steps = args.num_steps
 
+    if args.save_interval is not None:
+        config.save_interval = args.save_interval
+
+    if args.dataset_init_worker is not None:
+        config.dataset_init_worker = args.dataset_init_worker
+
+    if args.load_worker is not None:
+        config.load_worker = args.load_worker
+
     if rank == 0:
         logger.info(f"Using config: {args.config_name}")
         logger.info(f"World size: {world_size}, Local rank: {local_rank}")
@@ -551,6 +701,24 @@ def main():
         type=int,
         default=None,
         help="Override training steps for smoke tests or short runs",
+    )
+    parser.add_argument(
+        "--save-interval",
+        type=int,
+        default=None,
+        help="Override checkpoint save interval",
+    )
+    parser.add_argument(
+        "--dataset-init-worker",
+        type=int,
+        default=None,
+        help="Override dataset initialization workers",
+    )
+    parser.add_argument(
+        "--load-worker",
+        type=int,
+        default=None,
+        help="Override dataloader workers",
     )
 
     args = parser.parse_args()

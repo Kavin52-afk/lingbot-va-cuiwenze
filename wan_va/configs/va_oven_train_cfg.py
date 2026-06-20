@@ -11,13 +11,14 @@ va_oven_train_cfg.wan22_pretrained_model_name_or_path = (
     "./checkpoints/lingbot-va-base"
 )
 va_oven_train_cfg.dataset_path = (
-    "./dataset/Put_the_dish_into_the_oven_to_heat_it_up"
+    "/mnt/hwfile/cuiwenze/datasets/Put_the_dish_into_the_oven_to_heat_it_up"
 )
 va_oven_train_cfg.empty_emb_path = (
     va_oven_train_cfg.dataset_path + "/empty_emb.pt"
 )
 
 va_oven_train_cfg.env_type = "none"
+va_oven_train_cfg.frame_chunk_size = 4
 va_oven_train_cfg.height = 256
 va_oven_train_cfg.width = 256
 va_oven_train_cfg.action_dim = 30

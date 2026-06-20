@@ -10,3 +10,11 @@ checkpoints/
 train_out/
 *.log
 __pycache__/
+train_out/
+visualization/
+*.out
+*.err
+text_encoder/
+transformer/
+tokenizer/
+dataset/

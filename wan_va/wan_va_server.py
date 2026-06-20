@@ -4,6 +4,7 @@ import os
 import sys
 import time
 from functools import partial
+from pathlib import Path
 from PIL import Image
 from diffusers.video_processor import VideoProcessor
 from diffusers.utils import export_to_video
@@ -38,6 +39,77 @@ from utils import (
 )
 
 
+WAN_VA_ROOT = Path(__file__).resolve().parent
+REPO_ROOT = WAN_VA_ROOT.parent
+
+
+def _is_none_like(value):
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() in {"", "none", "null"}
+    return False
+
+
+def _resolve_path(path_value, *, base=REPO_ROOT):
+    path = Path(str(path_value)).expanduser()
+    if path.is_absolute():
+        return str(path.resolve())
+
+    for root in (base, REPO_ROOT, WAN_VA_ROOT):
+        candidate = (root / path).resolve()
+        if candidate.exists():
+            return str(candidate)
+    return str((base / path).resolve())
+
+
+def _component_path(job_config, attr_name, subdir):
+    explicit = getattr(job_config, attr_name, None)
+    if not _is_none_like(explicit):
+        return _resolve_path(explicit)
+    model_root = _resolve_path(job_config.wan22_pretrained_model_name_or_path)
+    return str((Path(model_root) / subdir).resolve())
+
+
+def _require_local_path(path, description):
+    if not Path(str(path)).expanduser().exists():
+        raise FileNotFoundError(
+            f"{description} not found: {path}. "
+            "Pass --model-root or the explicit component path arguments."
+        )
+
+
+def _validate_action_config(job_config):
+    action_dim = int(job_config.action_dim)
+    used_ids = list(job_config.used_action_channel_ids)
+    inverse_ids = list(job_config.inverse_used_action_channel_ids)
+    if not used_ids:
+        raise ValueError("used_action_channel_ids must not be empty.")
+    if any((idx < 0 or idx >= action_dim) for idx in used_ids):
+        raise ValueError(
+            f"used_action_channel_ids must be within [0, {action_dim - 1}], "
+            f"got {used_ids}."
+        )
+    if len(inverse_ids) != action_dim:
+        raise ValueError(
+            "inverse_used_action_channel_ids length must match action_dim: "
+            f"{len(inverse_ids)} != {action_dim}."
+        )
+    if max(inverse_ids) > len(used_ids) or min(inverse_ids) < 0:
+        raise ValueError(
+            "inverse_used_action_channel_ids values must index used channels "
+            f"or the padded zero channel; got max={max(inverse_ids)} "
+            f"with used_len={len(used_ids)}."
+        )
+    norm_stat = getattr(job_config, "norm_stat", {})
+    for key in ("q01", "q99"):
+        if len(norm_stat.get(key, [])) != action_dim:
+            raise ValueError(
+                f"norm_stat[{key!r}] length must match action_dim: "
+                f"{len(norm_stat.get(key, []))} != {action_dim}."
+            )
+
+
 class VA_Server:
 
     def __init__(self, job_config):
@@ -58,31 +130,46 @@ class VA_Server:
         self.scheduler.set_timesteps(1000, training=True)
         self.action_scheduler.set_timesteps(1000, training=True)
 
+        vae_path = _component_path(job_config, "vae_path", "vae")
+        tokenizer_path = _component_path(job_config, "tokenizer_path",
+                                         "tokenizer")
+        text_encoder_path = _component_path(job_config, "text_encoder_path",
+                                            "text_encoder")
+        transformer_path = _component_path(job_config, "transformer_path",
+                                           "transformer")
+
+        for component_path, desc in (
+            (vae_path, "Lingbot VAE path"),
+            (tokenizer_path, "Lingbot tokenizer path"),
+            (text_encoder_path, "Lingbot text encoder path"),
+            (transformer_path, "Lingbot transformer path"),
+        ):
+            _require_local_path(component_path, desc)
+
+        logger.info("Loading Lingbot VAE from %s", vae_path)
         self.vae = load_vae(
-            os.path.join(job_config.wan22_pretrained_model_name_or_path,
-                         'vae'),
+            vae_path,
             torch_dtype=self.dtype,
             torch_device='cpu' if self.enable_offload else self.device,
         )
         self.streaming_vae = WanVAEStreamingWrapper(self.vae)
 
-        self.tokenizer = load_tokenizer(
-            os.path.join(job_config.wan22_pretrained_model_name_or_path,
-                         'tokenizer'), )
+        logger.info("Loading Lingbot tokenizer from %s", tokenizer_path)
+        self.tokenizer = load_tokenizer(tokenizer_path)
 
+        logger.info("Loading Lingbot text encoder from %s", text_encoder_path)
         self.text_encoder = load_text_encoder(
-            os.path.join(job_config.wan22_pretrained_model_name_or_path,
-                         'text_encoder'),
+            text_encoder_path,
             torch_dtype=self.dtype,
             torch_device='cpu' if self.enable_offload else self.device,
         )
 
+        logger.info("Loading Lingbot transformer from %s", transformer_path)
         self.transformer = load_transformer(
-            os.path.join(job_config.wan22_pretrained_model_name_or_path,
-                         'transformer'),
+            transformer_path,
             torch_dtype=self.dtype,
             torch_device=self.device,
-            attn_mode="torch"
+            attn_mode=getattr(job_config, "attn_mode", "torch")
         )
         shard_fn = shard_model
         self.transformer = _configure_model(model=self.transformer,
@@ -94,6 +181,7 @@ class VA_Server:
 
         self.env_type = job_config.env_type
         self.streaming_vae_half = None
+        self._logged_obs_contract = False
         if self.env_type == 'robotwin_tshape':
             vae_half = load_vae(
                 os.path.join(job_config.wan22_pretrained_model_name_or_path,
@@ -338,9 +426,42 @@ class VA_Server:
             else:
                 height_i, width_i = self.height, self.width
 
+            history_images = []
+            for frame_idx, each in enumerate(images):
+                if k not in each:
+                    raise KeyError(
+                        f"Missing observation camera key {k!r} at history "
+                        f"index {frame_idx}. Expected ordered keys: "
+                        f"{list(self.job_config.obs_cam_keys)}. "
+                        f"Available keys: {list(each.keys())}"
+                    )
+                image = np.asarray(each[k])
+                if image.ndim != 3 or image.shape[-1] < 3:
+                    raise ValueError(
+                        f"Observation camera {k!r} must have shape [H,W,3], "
+                        f"got {image.shape}."
+                    )
+                history_images.append(image[..., :3])
+
+            if not self._logged_obs_contract:
+                obs_summary = {
+                    key: {
+                        'shape': tuple(np.asarray(images[0][key]).shape),
+                        'dtype': str(np.asarray(images[0][key]).dtype),
+                        'mean': float(np.asarray(images[0][key], dtype=np.float32).mean()),
+                    }
+                    for key in self.job_config.obs_cam_keys
+                    if key in images[0]
+                }
+                logger.info(
+                    "Lingbot obs camera order=%s first_frame_summary=%s",
+                    list(self.job_config.obs_cam_keys),
+                    obs_summary,
+                )
+                self._logged_obs_contract = True
+
             history_video_k = torch.from_numpy(
-                np.stack([each[k]
-                          for each in images])).float().permute(3, 0, 1, 2)
+                np.stack(history_images)).float().permute(3, 0, 1, 2)
             history_video_k = F.interpolate(history_video_k,
                                             size=(height_i, width_i),
                                             mode='bilinear',
@@ -679,7 +800,44 @@ def run(args):
     config = VA_CONFIGS[args.config_name]
     port = config.port if args.port is None else args.port
     if args.save_root is not None:
-        config.save_root = args.save_root
+        config.save_root = _resolve_path(args.save_root)
+    if args.model_root is not None:
+        config.wan22_pretrained_model_name_or_path = _resolve_path(args.model_root)
+    for arg_name in ("vae_path", "tokenizer_path", "text_encoder_path",
+                     "transformer_path"):
+        value = getattr(args, arg_name)
+        if value is not None:
+            setattr(config, arg_name, _resolve_path(value))
+    if args.attn_mode is not None:
+        config.attn_mode = args.attn_mode
+
+    _validate_action_config(config)
+    for attr_name, subdir, desc in (
+        ("vae_path", "vae", "Lingbot VAE path"),
+        ("tokenizer_path", "tokenizer", "Lingbot tokenizer path"),
+        ("text_encoder_path", "text_encoder", "Lingbot text encoder path"),
+        ("transformer_path", "transformer", "Lingbot transformer path"),
+    ):
+        _require_local_path(_component_path(config, attr_name, subdir), desc)
+    logger.info(
+        "Lingbot config check: config_name=%s action_dim=%s action_per_frame=%s "
+        "used_action_channel_ids_len=%s inverse_used_action_channel_ids_len=%s "
+        "infer_mode=%s host=%s port=%s attn_mode=%s obs_cam_keys=%s "
+        "used_action_channel_ids=%s model_root=%s transformer_path=%s",
+        args.config_name,
+        getattr(config, "action_dim", None),
+        getattr(config, "action_per_frame", None),
+        len(getattr(config, "used_action_channel_ids", [])),
+        len(getattr(config, "inverse_used_action_channel_ids", [])),
+        getattr(config, "infer_mode", None),
+        getattr(config, "host", None),
+        port,
+        getattr(config, "attn_mode", None),
+        list(getattr(config, "obs_cam_keys", [])),
+        list(getattr(config, "used_action_channel_ids", [])),
+        getattr(config, "wan22_pretrained_model_name_or_path", None),
+        getattr(config, "transformer_path", None),
+    )
     rank = int(os.getenv("RANK", 0))
     local_rank = int(os.environ.get('LOCAL_RANK', 0))
     world_size = int(os.environ.get("WORLD_SIZE", 1))
@@ -720,6 +878,27 @@ def main():
         type=str,
         default=None,
         help='save root'
+    )
+    parser.add_argument(
+        "--model-root",
+        type=str,
+        default=None,
+        help="Model root containing vae/tokenizer/text_encoder/transformer.",
+    )
+    parser.add_argument("--vae-path", type=str, default=None)
+    parser.add_argument("--tokenizer-path", type=str, default=None)
+    parser.add_argument("--text-encoder-path", type=str, default=None)
+    parser.add_argument(
+        "--transformer-path",
+        type=str,
+        default=None,
+        help="Fine-tuned transformer directory. Overrides model-root/transformer.",
+    )
+    parser.add_argument(
+        "--attn-mode",
+        type=str,
+        default=None,
+        help="Attention implementation passed to load_transformer.",
     )
     args = parser.parse_args()
     run(args)

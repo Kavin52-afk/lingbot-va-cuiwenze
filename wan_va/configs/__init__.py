@@ -11,6 +11,8 @@ from .va_libero_cfg import va_libero_cfg
 from .va_libero_train_cfg import va_libero_train_cfg
 from .va_libero_i2va import va_libero_i2va_cfg
 from .va_oven_train_cfg import va_oven_train_cfg
+from .va_oven_delta_train_cfg import va_oven_delta_train_cfg
+from .va_oven_lift2_fdm_infer_cfg import va_oven_lift2_fdm_infer_cfg
 
 VA_CONFIGS = {
     'robotwin': va_robotwin_cfg,
@@ -25,4 +27,6 @@ VA_CONFIGS = {
     'libero_train': va_libero_train_cfg,
     'libero_i2av': va_libero_i2va_cfg,
     'oven_train': va_oven_train_cfg,
+    'oven_delta_train': va_oven_delta_train_cfg,
+    'oven_lift2_fdm_infer': va_oven_lift2_fdm_infer_cfg,
 }
