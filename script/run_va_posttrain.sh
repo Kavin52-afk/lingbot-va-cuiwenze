@@ -4,12 +4,12 @@ set -x
 
 umask 007
  
-NGPU=${NGPU:-"8"}
+NGPU=${NGPU:-"4"}
 MASTER_PORT=${MASTER_PORT:-"29501"}
 PORT=${PORT:-"1106"}
 LOG_RANK=${LOG_RANK:-"0"}
 TORCHFT_LIGHTHOUSE=${TORCHFT_LIGHTHOUSE:-"http://localhost:29510"}
-CONFIG_NAME=${CONFIG_NAME:-"robotwin_train"} # robotwin_train, libero_train
+CONFIG_NAME=${CONFIG_NAME:-"oven_fdm_train"} # oven_train, robotwin_train, libero_train
 
 overrides=""
 if [ $# -ne 0 ]; then
@@ -30,6 +30,12 @@ config_name=${CONFIG_NAME}
 
 ## cmd setting
 export TOKENIZERS_PARALLELISM=false
+export PYTHONPATH="/mnt/hwfile/cuiwenze/env/wam_lerobot_site:${PYTHONPATH:-}"
+export HF_HOME="/mnt/petrelfs/cuiwenze/lingbot-va2/lingbot-va/checkpoints/huggingface_cache"
+export HF_DATASETS_CACHE="${HF_HOME}/datasets"
+export HUGGINGFACE_HUB_CACHE="${HF_HOME}/hub"
+export TORCH_NCCL_ENABLE_MONITORING=${TORCH_NCCL_ENABLE_MONITORING:-0}
+export TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC=${TORCH_NCCL_HEARTBEAT_TIMEOUT_SEC:-1800}
 PYTORCH_CUDA_ALLOC_CONF="expandable_segments:True" TORCHFT_LIGHTHOUSE=${torchft_lighthouse} \
 python -m torch.distributed.run \
     --nproc_per_node=${num_gpu} \
