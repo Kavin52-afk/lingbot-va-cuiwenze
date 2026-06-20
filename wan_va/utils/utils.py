@@ -53,24 +53,25 @@ def get_mesh_id(f, h, w, t, f_w=1, f_shift=0, action=False):
     return grid_id
 
 
+def _detach_to_cpu_for_save(obj):
+    if torch.is_tensor(obj):
+        return obj.detach().cpu()
+    if isinstance(obj, dict):
+        return {key: _detach_to_cpu_for_save(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [_detach_to_cpu_for_save(value) for value in obj]
+    if isinstance(obj, tuple):
+        return tuple(_detach_to_cpu_for_save(value) for value in obj)
+    if isinstance(obj, np.ndarray):
+        return obj.copy()
+    return obj
+
+
 def save_async(obj, file_path):
-    """
-    todo
-    """
-    if torch.is_tensor(obj) or (isinstance(obj, dict) and any(
-            torch.is_tensor(v) for v in obj.values())):
-        if torch.is_tensor(obj):
-            if obj.is_cuda:
-                obj = obj.cpu()
-        elif isinstance(obj, dict):
-            obj = {
-                k: v.cpu() if torch.is_tensor(v) else v
-                for k, v in obj.items()
-            }
-        executor.submit(torch.save, obj, file_path)
-    elif isinstance(obj, np.ndarray):
-        obj_copy = obj.copy()
-        executor.submit(np.save, file_path, obj_copy)
+    """Save without keeping CUDA tensors or autograd graphs alive."""
+    obj = _detach_to_cpu_for_save(obj)
+    if isinstance(obj, np.ndarray):
+        executor.submit(np.save, file_path, obj)
     else:
         executor.submit(torch.save, obj, file_path)
 
